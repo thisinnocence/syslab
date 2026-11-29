@@ -12,6 +12,10 @@
 - `$REPO_ROOT/linux/build/arch/arm64/boot/Image` 和配套 DTB
 - `$REPO_ROOT/busybox/build/`，包括 `_install`、`rootfs` 和 `initramfs.cpio.gz`
 
+BIOS 属于本 VM profile，构建产物保存在 `bios/build/`：
+
+- `bios/build/bios.bin`：通过 QEMU `-bios` 加载的 flat binary
+
 ## Prerequisites
 
 在 Ubuntu 上需要安装：
@@ -24,11 +28,17 @@ sudo apt install build-essential gcc-aarch64-linux-gnu ninja-build \
 ## VM Boot Contract
 
 - QEMU machine：自定义 `mini-virt`
-- CPU：machine 默认的 Cortex-A57，使用 `-smp 2` 启动两个 vCPU
+- CPU：machine 默认的 Cortex-A57，使用 `-smp 2` 启动两个 vCPU；machine 禁用 EL3，
+  CPU0 从 EL2 启动，PSCI conduit 为 SMC
 - 内存：固定使用 `-m 4G`，对应 machine 从 `0x40000000` 开始的 4 GiB RAM 映射
 - kernel：`$REPO_ROOT/linux/build/arch/arm64/boot/Image`
 - DTB：构建 `mini-virt.dtb` 并通过 `-dtb` 显式传入，描述 GICv3、architectural
   timer、PL011、SMMUv3、sec 和 PSCI
+- firmware boot：`bios/run.sh` 通过 `-bios bios/build/bios.bin` 从 `0x0` 的
+  128 KiB ROM 启动 BIOS；BIOS 把 QEMU `-device loader` 预载的 kernel/initrd
+  搬到最终地址并改写 DTB 后跳转；沿用同一个 DTB、initramfs 和 bootargs 语义
+- direct boot：`run.sh` 仍使用 QEMU `-kernel`/`-initrd` 的内置 loader，作为
+  BIOS 路径的对照和回归入口
 - SMMUv3：128 KiB MMIO `0x0b000000-0x0b01ffff`，SPI 3–6，Stage 1 coherent DMA；
   SEC 四个 VF 分别使用 SID 1–4，不涉及 PCIe、ITS/MSI、ATS/PRI、SVA 或 Stage 2
 - SEC：一个片内设备，四个固定 VF，各有 4 KB MMIO 窗口
@@ -55,7 +65,12 @@ sudo apt install build-essential gcc-aarch64-linux-gnu ninja-build \
 ```sh
 cd vm/aarch64/mini-virt
 ./build-all.sh
+
+# direct boot，QEMU 内置 loader
 ./run.sh
+
+# firmware boot，自定义 BIOS
+./bios/run.sh
 ```
 
 guest 会在 `ttyAMA0` 上启动交互式 BusyBox shell
@@ -63,7 +78,36 @@ guest 会在 `ttyAMA0` 上启动交互式 BusyBox shell
 - 执行 `exit` 或 `poweroff` 可正常关闭 guest
 - 按 `Ctrl-a c` 进入 QEMU monitor 后输入 `q` 可退出 QEMU
 
-如需单独重建某个组件，运行对应的 `build-*.sh` 脚本
+如需单独重建某个组件，运行对应的 `build-*.sh` 脚本。BIOS 可用
+`bios/build.sh` 单独重建；`bios/run.sh` 会检查 `bios/build/bios.bin` 是否存在。
+
+## BIOS firmware boot
+
+`bios/` 是一个不链接 libc 的 freestanding AArch64 BIOS。`mini-virt` 在
+`0x0` 映射 128 KiB firmware ROM；`-bios` 指定的 flat binary 加载到该 ROM，
+CPU0 从 reset vector 以 EL2 执行。
+
+mini-virt 没有磁盘和 fw_cfg，因此 `bios/run.sh` 用 QEMU `-device loader`
+把 kernel、initrd 和 bootinfo 预载到 RAM，再由 BIOS 搬到最终地址：
+
+| 地址 | 用途 |
+|---|---|
+| `0x00000000` | BIOS ROM |
+| `0x40000000` | QEMU 加载的 DTB |
+| `0x40100000` | bootinfo manifest |
+| `0x401f0000` | BIOS stack top |
+| `0x40200000` | kernel 最终地址 |
+| `0x44000000` | kernel staging |
+| `0x48000000` | initrd 最终地址 |
+| `0x50000000` | initrd staging |
+
+BIOS 会校验 arm64 `Image` magic，搬移 kernel/initrd，并改写 DTB 的
+`/chosen/bootargs`、`linux,initrd-start` 和 `linux,initrd-end`。由于 QEMU
+不允许 firmware boot 使用 `-append`，bootargs 由 `bios/run.sh` 写入
+`bios/build/bootinfo.bin`，再由 BIOS 写入 DTB；`SEC_FAULT_TEST` 仍然生效。
+DTS 中保留 8-byte initrd 属性占位，BIOS 只改值，不在 guest 内扩展 FDT。
+
+具体构建、内存布局和调试方式见 [`bios/README.md`](bios/README.md)。
 
 ## SEC 多进程验证
 
@@ -78,12 +122,14 @@ host 使用 `SEC_FAULT_TEST=1 ./vm/aarch64/mini-virt/run.sh` 重新启动后，g
 ## PSCI 与 CPU hotplug
 
 本 profile 使用 TCG 内置 PSCI 1.1 仿真，conduit 为 SMC，无需 TF-A。
-CPU0 由 QEMU direct boot；CPU1 初始 powered-off，由 Linux `CPU_ON` 启动。
+machine 禁用 EL3，CPU0 从 EL2 启动；direct boot 和 BIOS firmware boot 使用同一套
+PSCI 配置。CPU1 初始 powered-off，由 Linux `CPU_ON` 启动。
 DTS 的 CPU 节点使用 `enable-method = "psci"`；QEMU 在加载 DTB 时根据实际
 conduit 重建 `/psci`。内核启用 `CONFIG_ARM_PSCI_FW=y` 和 `CONFIG_HOTPLUG_CPU=y`。
 
 host 使用 `PSCI_TRACE=/tmp/mini-virt-psci.trace ./run.sh` 记录 PSCI 请求和
-`arm_powerctl_*` API；不设置该变量时不额外开启 trace。
+`arm_powerctl_*` API；不设置该变量时不额外开启 trace。`bios/run.sh` 也支持
+同一个 `PSCI_TRACE` 环境变量。
 initramfs 包含 `/psci.sh`，在 guest 中执行会对 CPU1 做三轮 offline/online，
 检查 online/present 状态，最终恢复双核在线并输出 `psci test: PASS`。
 也可直接使用 `echo 0` / `echo 1` 写 `/sys/devices/system/cpu/cpu1/online`。
